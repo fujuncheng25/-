@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 
 from flask import Flask, Response, render_template_string, request, send_file
@@ -16,6 +17,24 @@ from excel_team_converter import FormatError, convert_excel
 
 ALLOWED_EXTENSIONS = {".xlsx"}
 WORK_DIR = Path(tempfile.mkdtemp(prefix="excel_team_webui_"))
+
+
+def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
+    if not dotenv_path.exists():
+        return
+
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if not key:
+            continue
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 HTML_TEMPLATE = """
@@ -41,7 +60,7 @@ HTML_TEMPLATE = """
 <body>
   <div class="wrap">
     <h1>Excel Team Summary Converter</h1>
-    <p class="muted">Upload your workbook, then download the converted team summary file.</p>
+                <p class="muted">Upload your workbook, describe your scope in natural language, then download a ZIP with results.</p>
     <form method="post" enctype="multipart/form-data">
       <label for="excel_file">Excel file (.xlsx)</label>
       <input id="excel_file" name="excel_file" type="file" accept=".xlsx" required />
@@ -50,20 +69,11 @@ HTML_TEMPLATE = """
       <input id="sheet_pattern" name="sheet_pattern" type="text" value="{{ sheet_pattern }}" />
       <p class="muted">Default <code>.*</code> converts all sheets. Example: <code>^Q(1[0-6]|[1-9])$</code></p>
 
-            <label for="range_query">Range query (AI include/exclude check)</label>
-            <input id="range_query" name="range_query" type="text" value="{{ range_query }}" />
-            <p class="muted">AI uses this query to decide whether each page should be included.</p>
+            <label for="task_description">Scope description</label>
+            <input id="task_description" name="task_description" type="text" value="{{ task_description }}" placeholder="Example: Please include only qualification matches from Q1 to Q16 and ignore empty pages." />
+            <p class="muted">Write one clear sentence describing what should be included.</p>
 
-            <label for="ai_model">AI model</label>
-            <input id="ai_model" name="ai_model" type="text" value="{{ ai_model }}" />
-
-            <label for="use_ai" style="display:flex; align-items:center; gap:8px; font-weight:600; margin-top:12px;">
-                <input id="use_ai" name="use_ai" type="checkbox" {% if use_ai %}checked{% endif %} />
-                Enable AI-assisted uniformilize phase
-            </label>
-            <p class="muted">Requires environment variable <code>OPENAI_API_KEY</code>.</p>
-
-      <button type="submit">Convert and Download</button>
+            <button type="submit">Convert and Download ZIP</button>
     </form>
 
     {% if error_message %}
@@ -84,13 +94,12 @@ HTML_TEMPLATE = """
 
 
 app = Flask(__name__)
+_load_dotenv_if_present()
 
 
 def _render(
     sheet_pattern: str = r".*",
-    range_query: str = "",
-    use_ai: bool = False,
-    ai_model: str = "gpt-4o",
+    task_description: str = "",
     error_title: str = "",
     error_message: str = "",
     error_sheet: str = "",
@@ -99,9 +108,7 @@ def _render(
     return render_template_string(
         HTML_TEMPLATE,
         sheet_pattern=sheet_pattern,
-        range_query=range_query,
-        use_ai=use_ai,
-        ai_model=ai_model,
+        task_description=task_description,
         error_title=error_title,
         error_message=error_message,
         error_sheet=error_sheet,
@@ -120,16 +127,14 @@ def index() -> Response | str:
 
     uploaded = request.files.get("excel_file")
     sheet_pattern = request.form.get("sheet_pattern", r".*").strip() or r".*"
-    range_query = request.form.get("range_query", "").strip()
-    use_ai = request.form.get("use_ai") == "on"
-    ai_model = request.form.get("ai_model", "gpt-4o").strip() or "gpt-4o"
+    task_description = request.form.get("task_description", "").strip()
+    use_ai = True
+    ai_model = "gpt-4o"
 
     if uploaded is None or uploaded.filename is None or uploaded.filename.strip() == "":
         return _render(
             sheet_pattern=sheet_pattern,
-            range_query=range_query,
-            use_ai=use_ai,
-            ai_model=ai_model,
+            task_description=task_description,
             error_title="INPUT ERROR",
             error_message="Please choose an Excel file.",
         )
@@ -138,9 +143,7 @@ def index() -> Response | str:
     if _invalid_extension(safe_name):
         return _render(
             sheet_pattern=sheet_pattern,
-            range_query=range_query,
-            use_ai=use_ai,
-            ai_model=ai_model,
+            task_description=task_description,
             error_title="INPUT ERROR",
             error_message="Only .xlsx files are supported.",
         )
@@ -150,53 +153,105 @@ def index() -> Response | str:
     except re.error as exc:
         return _render(
             sheet_pattern=sheet_pattern,
-            range_query=range_query,
-            use_ai=use_ai,
-            ai_model=ai_model,
+            task_description=task_description,
             error_title="INPUT ERROR",
             error_message=f"Invalid regex in sheet pattern: {exc}",
         )
 
     token = uuid.uuid4().hex
     input_path = WORK_DIR / f"{token}_{safe_name}"
-    output_path = WORK_DIR / f"{token}_{Path(safe_name).stem}_team_summary.xlsx"
+    summary_output_path = WORK_DIR / f"{token}_{Path(safe_name).stem}_team_summary.xlsx"
+    uniformized_output_path = WORK_DIR / f"{token}_{Path(safe_name).stem}_uniformized.xlsx"
+    zip_output_path = WORK_DIR / f"{token}_{Path(safe_name).stem}_outputs.zip"
 
     uploaded.save(input_path)
 
-    try:
+    def _run_conversion(smart: bool) -> None:
         convert_excel(
             input_path,
-            output_path,
+            summary_output_path,
             sheet_pattern,
-            use_ai=use_ai,
+            use_ai=smart,
             ai_model=ai_model,
-            range_query=range_query,
+            range_query=task_description,
+            uniformized_output_path=uniformized_output_path,
         )
+
+    try:
+        _run_conversion(smart=use_ai)
     except FormatError as exc:
+        recoverable_tokens = [
+            "requires credentials",
+            "requires the 'openai' package",
+            "429",
+            "rate limit",
+            "timeout",
+            "connection",
+            "temporarily unavailable",
+            "api",
+        ]
+        detail = str(exc)
+        if any(token in detail.lower() for token in recoverable_tokens):
+            try:
+                _run_conversion(smart=False)
+            except FormatError:
+                pass
+            except Exception:
+                pass
+
+        if summary_output_path.exists() and uniformized_output_path.exists():
+            with zipfile.ZipFile(zip_output_path, mode="w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                bundle.write(summary_output_path, arcname=f"{Path(safe_name).stem}_team_summary.xlsx")
+                bundle.write(uniformized_output_path, arcname=f"{Path(safe_name).stem}_uniformized.xlsx")
+
+            return send_file(
+                zip_output_path,
+                as_attachment=True,
+                download_name=f"{Path(safe_name).stem}_outputs.zip",
+                mimetype="application/zip",
+            )
+
         return _render(
             sheet_pattern=sheet_pattern,
-            range_query=range_query,
-            use_ai=use_ai,
-            ai_model=ai_model,
+            task_description=task_description,
             error_title="FORMAT ERROR",
-            error_message=str(exc),
+            error_message=detail,
             error_sheet=exc.sheet_name or "",
         )
     except Exception as exc:  # pragma: no cover
+        try:
+            _run_conversion(smart=False)
+        except Exception:
+            pass
+
+        if summary_output_path.exists() and uniformized_output_path.exists():
+            with zipfile.ZipFile(zip_output_path, mode="w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                bundle.write(summary_output_path, arcname=f"{Path(safe_name).stem}_team_summary.xlsx")
+                bundle.write(uniformized_output_path, arcname=f"{Path(safe_name).stem}_uniformized.xlsx")
+
+            return send_file(
+                zip_output_path,
+                as_attachment=True,
+                download_name=f"{Path(safe_name).stem}_outputs.zip",
+                mimetype="application/zip",
+            )
+
         return _render(
             sheet_pattern=sheet_pattern,
-            range_query=range_query,
-            use_ai=use_ai,
-            ai_model=ai_model,
+            task_description=task_description,
             error_title="ERROR",
             error_message=str(exc),
         )
 
+    with zipfile.ZipFile(zip_output_path, mode="w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.write(summary_output_path, arcname=f"{Path(safe_name).stem}_team_summary.xlsx")
+        bundle.write(uniformized_output_path, arcname=f"{Path(safe_name).stem}_uniformized.xlsx")
+
     return send_file(
-        output_path,
+        zip_output_path,
         as_attachment=True,
-        download_name=f"{Path(safe_name).stem}_team_summary.xlsx",
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        download_name=f"{Path(safe_name).stem}_outputs.zip",
+        mimetype="application/zip",
     )
 
 

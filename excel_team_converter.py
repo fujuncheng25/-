@@ -45,6 +45,25 @@ REQUIRED_FIELD_KEYS: List[Tuple[str, str]] = [
 
 TEAM_HEADER_RE = re.compile(r"^(Red|Blue)\s+(\d+)$", re.IGNORECASE)
 TEAM_HEADER_RELAXED_RE = re.compile(r"^(red|blue|r|b)\s*[-_:]?\s*(\d+)$", re.IGNORECASE)
+DEFAULT_GITHUB_MODELS_BASE_URL = "https://models.github.ai/inference"
+
+
+def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
+    if not dotenv_path.exists():
+        return
+
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if not key:
+            continue
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 class FormatError(Exception):
@@ -75,6 +94,7 @@ class UniformizedPatch:
 
 class AiUniformizer:
     def __init__(self, model: str, api_key: Optional[str] = None):
+        _load_dotenv_if_present()
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -82,14 +102,34 @@ class AiUniformizer:
                 "AI mode requires the 'openai' package. Install with: pip install openai"
             ) from exc
 
-        resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+        github_market_key = (
+            os.environ.get("GITHUB_MODELS_API_KEY")
+            or os.environ.get("GITHUB_AI_MARKET_API_KEY")
+            or os.environ.get("GITHUB_TOKEN")
+            or os.environ.get("GITHUB_PAT")
+        )
+        resolved_key = api_key or os.environ.get("OPENAI_API_KEY") or github_market_key
         if not resolved_key:
             raise FormatError(
-                "AI mode requires OPENAI_API_KEY (or --openai-api-key)."
+                (
+                    "AI mode requires credentials in .env or environment: "
+                    "OPENAI_API_KEY / GITHUB_MODELS_API_KEY / GITHUB_TOKEN "
+                    "(or --openai-api-key)."
+                )
             )
 
+        configured_base_url = os.environ.get("OPENAI_BASE_URL")
+        use_github_base = bool(github_market_key and not os.environ.get("OPENAI_API_KEY") and not configured_base_url)
+        base_url = configured_base_url or (DEFAULT_GITHUB_MODELS_BASE_URL if use_github_base else None)
+
+        if base_url and "models.github.ai" in base_url and model == "gpt-4o":
+            model = "openai/gpt-4o"
+
         self.model = model
-        self._client = OpenAI(api_key=resolved_key)
+        if base_url:
+            self._client = OpenAI(api_key=resolved_key, base_url=base_url)
+        else:
+            self._client = OpenAI(api_key=resolved_key)
 
     def _request_json(self, system_prompt: str, payload: Dict[str, object]) -> Dict[str, object]:
         response = self._client.chat.completions.create(
@@ -602,7 +642,10 @@ def _uniformilize_sheet_ai(
     try:
         row_map = _find_required_rows_exact(ws, sheet_name)
     except FormatError:
-        row_map = _try_get_required_rows_with_ai(ws, sheet_name, ai_uniformizer)
+        try:
+            row_map = _try_get_required_rows_with_ai(ws, sheet_name, ai_uniformizer)
+        except FormatError:
+            return []
 
     patches: List[UniformizedPatch] = []
 
@@ -756,6 +799,41 @@ def analyze_uniformized_patches(patches: List[UniformizedPatch], output_path: Pa
     return len(team_stats)
 
 
+def write_uniformized_patches_workbook(patches: List[UniformizedPatch], output_path: Path) -> None:
+    out_wb = Workbook()
+    out_ws = out_wb.active
+    out_ws.title = "Uniformized Patches"
+    out_ws.append(
+        [
+            "Source Sheet",
+            "Team Header",
+            "Team#",
+            "Autonomous Fuel Out",
+            "Autonomous Fuel In",
+            "Teleop Fuel Out",
+            "Teleop Fuel In",
+            "Ranking Points",
+        ]
+    )
+
+    for patch in patches:
+        out_ws.append(
+            [
+                patch.sheet_name,
+                patch.team_header,
+                patch.team_id,
+                patch.values[("Autonomous", "Fuel Out")],
+                patch.values[("Autonomous", "Fuel In")],
+                patch.values[("Teleop", "Fuel Out")],
+                patch.values[("Teleop", "Fuel In")],
+                patch.values[("End&AfterGame", "Ranking Points")],
+            ]
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    out_wb.save(output_path)
+
+
 def convert_excel(
     input_path: Path,
     output_path: Path,
@@ -765,7 +843,10 @@ def convert_excel(
     ai_model: str = "gpt-4o",
     range_query: Optional[str] = None,
     openai_api_key: Optional[str] = None,
+    uniformized_output_path: Optional[Path] = None,
 ) -> int:
+    _load_dotenv_if_present()
+
     ai_uniformizer: Optional[AiUniformizer] = None
     if use_ai:
         ai_uniformizer = AiUniformizer(model=ai_model, api_key=openai_api_key)
@@ -776,6 +857,8 @@ def convert_excel(
         range_query=range_query,
         ai_uniformizer=ai_uniformizer,
     )
+    if uniformized_output_path is not None:
+        write_uniformized_patches_workbook(patches, uniformized_output_path)
     return analyze_uniformized_patches(patches, output_path)
 
 

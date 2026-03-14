@@ -28,6 +28,14 @@ export OPENAI_API_KEY="<your_key>"
 python excel_team_converter.py INPUT.xlsx -o OUTPUT.xlsx --use-ai --range-query "Q1-Q16 qualification"
 ```
 
+Or use `.env` (auto-loaded). For GitHub AI Marketplace/GitHub Models you can set:
+
+```env
+GITHUB_MODELS_API_KEY=<your_key>
+# Optional if you want to set explicitly:
+# OPENAI_BASE_URL=https://models.github.ai/inference
+```
+
 Optional AI flags:
 
 - `--ai-model` (default `gpt-4o`)
@@ -51,9 +59,11 @@ In the page:
 
 - Upload an `.xlsx` workbook.
 - Optionally set sheet regex (default `.*`).
-- Optionally set AI range query.
-- Optionally enable AI-assisted uniformilize and model.
-- Click **Convert and Download** to get the result file.
+- Optionally provide a natural-language scope description.
+- Click **Convert and Download ZIP** to get both files:
+	- `<input>_team_summary.xlsx` (analyzer result)
+	- `<input>_uniformized.xlsx` (processed/uniformized workbook)
+- If smart processing service is unavailable, the app automatically falls back to local processing.
 
 Optional: only convert selected pages/sheets (regex):
 
